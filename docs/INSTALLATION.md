@@ -20,20 +20,19 @@ Este guia detalha os requisitos mínimos, formas de instalação no Windows e va
 
 ## Opção 1: Instalação via Release oficial (recomendado para usuários)
 
-> **Pendente de publicação:** o link direto para a página de Releases do GitHub será adicionado assim que o mantenedor publicar o repositório e a primeira versão de lançamento.
-
-Quando a versão de lançamento estiver disponível:
-
-### Usando o instalador (`.msi` ou `-setup.exe`)
-1. Baixe o instalador correspondente à versão mais recente (`AI Usage Monitor_<versão>_x64_en-US.msi` ou `AI Usage Monitor_<versão>_x64-setup.exe`).
-2. Execute o instalador e siga as etapas do assistente.
-3. Abra o **AI Usage Monitor** pelo Menu Iniciar.
+- **Download direto do executável portátil:** [`ai-usage-monitor.exe`](https://github.com/rascunho2607/IAUsageMonitor/releases/latest/download/ai-usage-monitor.exe)
+- **Página de versões:** [GitHub Releases](https://github.com/rascunho2607/IAUsageMonitor/releases/latest)
 
 ### Usando o executável portátil (`ai-usage-monitor.exe`)
-1. Baixe `ai-usage-monitor.exe`.
+1. Baixe [`ai-usage-monitor.exe`](https://github.com/rascunho2607/IAUsageMonitor/releases/latest/download/ai-usage-monitor.exe).
 2. Mova o arquivo para uma pasta permanente de sua preferência (por exemplo, `C:\Users\<seu-usuario>\Apps\AIUsageMonitor\ai-usage-monitor.exe`).
    > **Dica:** se você pretende ativar **Iniciar com o Windows**, evite executar o binário diretamente da pasta `Downloads`, pois o registro do Windows apontará para o caminho atual do executável.
 3. Execute `ai-usage-monitor.exe` com duplo clique.
+
+### Usando o instalador (`.msi` ou `-setup.exe`, quando disponível na Release)
+1. Baixe o instalador correspondente à versão mais recente (`AI Usage Monitor_<versão>_x64_en-US.msi` ou `AI Usage Monitor_<versão>_x64-setup.exe`).
+2. Execute o instalador e siga as etapas do assistente.
+3. Abra o **AI Usage Monitor** pelo Menu Iniciar.
 
 ---
 

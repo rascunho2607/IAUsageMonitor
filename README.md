@@ -4,6 +4,10 @@ Painel desktop compacto para **Windows** que monitora, em uma única janela popu
 
 Construído com **Tauri v2 (Rust + WebView2)** e **React + TypeScript**, o aplicativo roda em segundo plano na bandeja do sistema com baixo consumo de memória (~33 MB de RAM), armazenamento local em SQLite e credenciais protegidas via Windows DPAPI.
 
+> **[Baixar `ai-usage-monitor.exe` para Windows (64-bit)](https://github.com/rascunho2607/IAUsageMonitor/releases/latest/download/ai-usage-monitor.exe)** · [Página de Releases](https://github.com/rascunho2607/IAUsageMonitor/releases/latest)
+>
+> *Executável portátil standalone (~11 MB) — basta baixar, salvar em uma pasta fixa e abrir (não precisa compilar nem instalar dependências).*
+
 ---
 
 ## Sumário
@@ -53,18 +57,12 @@ Construído com **Tauri v2 (Rust + WebView2)** e **React + TypeScript**, o aplic
 
 ## Capturas de tela
 
-A pasta [`docs/screenshots/`](docs/screenshots/README.md) está preparada para armazenar capturas reais da interface nos temas escuro e claro.
-
-> **Status:** capturas oficiais pendentes de publicação pelo mantenedor. Consulte [`docs/screenshots/README.md`](docs/screenshots/README.md) para os nomes de arquivo esperados (`dashboard-dark.png`, `dashboard-light.png`, `settings-dark.png`, `settings-light.png`) e o checklist de privacidade antes de adicioná-las.
-
-<!--
-Quando as capturas reais forem adicionadas em docs/screenshots/, descomente a tabela abaixo:
-
 | Modo Escuro | Modo Claro |
 | :---: | :---: |
-| ![Painel no modo escuro](docs/screenshots/dashboard-dark.png) | ![Painel no modo claro](docs/screenshots/dashboard-light.png) |
-| ![Configurações no modo escuro](docs/screenshots/settings-dark.png) | ![Configurações no modo claro](docs/screenshots/settings-light.png) |
--->
+| <img src="docs/screenshots/dashboard-dark.png" alt="Painel principal no modo escuro" width="340" /> | <img src="docs/screenshots/dashboard-light.png" alt="Painel principal no modo claro" width="340" /> |
+| <img src="docs/screenshots/settings-dark.png" alt="Configurações no modo escuro" width="340" /> | <img src="docs/screenshots/settings-light.png" alt="Configurações no modo claro" width="340" /> |
+
+<sub>Capturas da interface real com dados ilustrativos (veja [`docs/screenshots/README.md`](docs/screenshots/README.md)).</sub>
 
 ---
 
@@ -74,12 +72,12 @@ Quando as capturas reais forem adicionadas em docs/screenshots/, descomente a ta
 - **Sistema operacional:** Windows 10 (64-bit) ou Windows 11 (64-bit).
 - **WebView2 Runtime:** já presente nativamente no Windows 11 e na maioria das instalações atualizadas do Windows 10 (caso ausente, o instalador oficial da Microsoft é necessário).
 
-### Opção 1: Versão pré-compilada (Releases)
-> **Nota:** o link oficial de Releases no GitHub ainda está pendente de publicação pelo mantenedor do repositório.
+### Opção 1: Versão pré-compilada (Releases — recomendado)
 
-Quando disponível na aba **Releases**:
-1. Baixe o instalador (`.msi` ou `-setup.exe`) ou o executável portátil (`ai-usage-monitor.exe`).
-2. Execute o instalador e conclua o assistente, ou salve `ai-usage-monitor.exe` em uma pasta fixa (ex.: `C:\Ferramentas\AIUsageMonitor\`).
+1. Baixe diretamente o executável portátil para Windows 64-bit:
+   - **Download direto:** [`ai-usage-monitor.exe`](https://github.com/rascunho2607/IAUsageMonitor/releases/latest/download/ai-usage-monitor.exe)
+   - **Todas as versões:** [GitHub Releases](https://github.com/rascunho2607/IAUsageMonitor/releases/latest)
+2. Salve `ai-usage-monitor.exe` em uma pasta fixa (ex.: `C:\Ferramentas\AIUsageMonitor\`) — especialmente se pretende ativar **Iniciar com o Windows** — e execute com duplo clique.
 
 ### Opção 2: Compilar localmente a partir do código-fonte
 Veja o passo a passo completo em [`docs/INSTALLATION.md`](docs/INSTALLATION.md) e [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md).
