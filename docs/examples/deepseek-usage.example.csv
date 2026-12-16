@@ -1,0 +1,4 @@
+timestamp,model,prompt_tokens,completion_tokens,cache_hit_tokens,total_tokens
+2026-12-14 09:15:00,deepseek-chat,1200,350,600,1550
+2026-12-15 14:40:00,deepseek-reasoner,3400,1100,0,4500
+2026-12-16 10:05:00,deepseek-chat,850,240,400,1090
