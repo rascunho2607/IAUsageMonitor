@@ -6,8 +6,9 @@ use crate::models::{
     SubscriptionProviderData, TokenBreakdown,
 };
 use crate::secrets;
-use chrono::{DateTime, Datelike, Duration, Local, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveTime, TimeZone};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -405,83 +406,166 @@ impl Database {
     ) -> Result<DeepSeekPeriodSummary, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let source_filter = if include_opencode {
-            "source IN ('proxy', 'csv', 'opencode')"
+            "source IN ('proxy', 'csv', 'claude_delegate', 'opencode')"
         } else {
-            "source IN ('proxy', 'csv')"
+            "source IN ('proxy', 'csv', 'claude_delegate')"
         };
 
-        let totals_sql = format!(
+        struct UsageRow {
+            source: String,
+            occurred_at: i64,
+            model: String,
+            input_tokens: i64,
+            output_tokens: i64,
+            cache_read_tokens: i64,
+            cache_write_tokens: i64,
+            total_tokens: i64,
+            request_count: i64,
+        }
+
+        let usage_sql = format!(
             "SELECT
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cache_read_tokens), 0),
-                COALESCE(SUM(cache_write_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(request_count), 0)
+                source,
+                occurred_at,
+                model,
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                total_tokens,
+                request_count
              FROM deepseek_usage_events
              WHERE occurred_at >= ?1 AND occurred_at <= ?2 AND {source_filter}"
         );
 
-        let totals = conn
-            .query_row(&totals_sql, params![start_ts, end_ts], |row| {
-                Ok(TokenBreakdown {
-                    input_tokens: row.get(0)?,
-                    output_tokens: row.get(1)?,
-                    cache_read_tokens: row.get(2)?,
-                    cache_write_tokens: row.get(3)?,
-                    total_tokens: row.get(4)?,
-                    request_count: row.get(5)?,
-                })
-            })
-            .map_err(|e| e.to_string())?;
-
-        let by_model_sql = format!(
-            "SELECT
-                model,
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(cache_read_tokens + cache_write_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(request_count), 0)
-             FROM deepseek_usage_events
-             WHERE occurred_at >= ?1 AND occurred_at <= ?2 AND {source_filter}
-             GROUP BY model
-             ORDER BY SUM(total_tokens) DESC"
-        );
-
-        let mut stmt = conn.prepare(&by_model_sql).map_err(|e| e.to_string())?;
-        let by_model = stmt
+        let mut stmt = conn.prepare(&usage_sql).map_err(|e| e.to_string())?;
+        let raw_rows: Vec<UsageRow> = stmt
             .query_map(params![start_ts, end_ts], |row| {
-                Ok(ModelTokenBreakdown {
-                    model: row.get(0)?,
-                    input_tokens: row.get(1)?,
-                    output_tokens: row.get(2)?,
-                    cache_tokens: row.get(3)?,
-                    total_tokens: row.get(4)?,
-                    request_count: row.get(5)?,
+                Ok(UsageRow {
+                    source: row.get(0)?,
+                    occurred_at: row.get(1)?,
+                    model: row.get(2)?,
+                    input_tokens: row.get(3)?,
+                    output_tokens: row.get(4)?,
+                    cache_read_tokens: row.get(5)?,
+                    cache_write_tokens: row.get(6)?,
+                    total_tokens: row.get(7)?,
+                    request_count: row.get(8)?,
                 })
             })
             .map_err(|e| e.to_string())?
             .filter_map(|r| r.ok())
             .collect();
 
-        let cost_row: Option<(f64, String)> = conn
-            .query_row(
-                "SELECT SUM(cost), currency
-                 FROM deepseek_cost_events
-                 WHERE occurred_at >= ?1 AND occurred_at <= ?2
-                 GROUP BY currency
-                 ORDER BY CASE WHEN currency = 'USD' THEN 0 ELSE 1 END, SUM(cost) DESC
-                 LIMIT 1",
-                params![start_ts, end_ts],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
+        // Reconcile official CSV daily buckets vs live local sources per local calendar day
+        // so historical days that already have a CSV import are never double-counted, while
+        // newer days (or partial-day CSVs later exceeded by live calls) update automatically.
+        let mut by_day: HashMap<NaiveDate, (Vec<UsageRow>, Vec<UsageRow>)> = HashMap::new();
+        for row in raw_rows {
+            let day = local_day_from_ts(row.occurred_at);
+            let entry = by_day.entry(day).or_default();
+            if row.source == "csv" {
+                entry.0.push(row);
+            } else {
+                entry.1.push(row);
+            }
+        }
+
+        let mut totals = TokenBreakdown::default();
+        let mut model_map: HashMap<String, ModelTokenBreakdown> = HashMap::new();
+
+        for (_day, (csv_rows, live_rows)) in by_day {
+            let csv_total: i64 = csv_rows.iter().map(|r| r.total_tokens).sum();
+            let live_total: i64 = live_rows.iter().map(|r| r.total_tokens).sum();
+            let chosen = if !csv_rows.is_empty() && (live_rows.is_empty() || csv_total >= live_total)
+            {
+                csv_rows
+            } else {
+                live_rows
+            };
+
+            for r in chosen {
+                totals.input_tokens += r.input_tokens;
+                totals.output_tokens += r.output_tokens;
+                totals.cache_read_tokens += r.cache_read_tokens;
+                totals.cache_write_tokens += r.cache_write_tokens;
+                totals.total_tokens += r.total_tokens;
+                totals.request_count += r.request_count;
+
+                let m = model_map.entry(r.model.clone()).or_insert_with(|| {
+                    ModelTokenBreakdown {
+                        model: r.model,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_tokens: 0,
+                        total_tokens: 0,
+                        request_count: 0,
+                    }
+                });
+                m.input_tokens += r.input_tokens;
+                m.output_tokens += r.output_tokens;
+                m.cache_tokens += r.cache_read_tokens + r.cache_write_tokens;
+                m.total_tokens += r.total_tokens;
+                m.request_count += r.request_count;
+            }
+        }
+
+        let mut by_model: Vec<ModelTokenBreakdown> = model_map.into_values().collect();
+        by_model.sort_by(|a, b| {
+            b.total_tokens
+                .cmp(&a.total_tokens)
+                .then_with(|| a.model.cmp(&b.model))
+        });
+
+        let cost_sql = format!(
+            "SELECT source, occurred_at, cost, currency
+             FROM deepseek_cost_events
+             WHERE occurred_at >= ?1 AND occurred_at <= ?2 AND {source_filter}"
+        );
+        let mut cost_stmt = conn.prepare(&cost_sql).map_err(|e| e.to_string())?;
+        let mut cost_by_currency_day: HashMap<(String, NaiveDate), (f64, f64)> = HashMap::new();
+        let cost_iter = cost_stmt
+            .query_map(params![start_ts, end_ts], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
             .map_err(|e| e.to_string())?;
 
-        let (cost_total, cost_currency) = match cost_row {
-            Some((total, cur)) if total > 0.0 => (Some(total), Some(cur)),
-            _ => (None, None),
+        for row in cost_iter.flatten() {
+            let (source, occurred_at, cost, currency) = row;
+            let day = local_day_from_ts(occurred_at);
+            let entry = cost_by_currency_day.entry((currency, day)).or_insert((0.0, 0.0));
+            if source == "csv" {
+                entry.0 += cost;
+            } else {
+                entry.1 += cost;
+            }
+        }
+
+        let mut cost_by_currency: HashMap<String, f64> = HashMap::new();
+        for ((currency, _day), (csv_cost, live_cost)) in cost_by_currency_day {
+            *cost_by_currency.entry(currency).or_insert(0.0) += csv_cost.max(live_cost);
+        }
+
+        let mut currency_totals: Vec<(String, f64)> = cost_by_currency
+            .into_iter()
+            .filter(|(_, total)| *total > 0.0)
+            .collect();
+        currency_totals.sort_by(|a, b| {
+            let a_usd = if a.0 == "USD" { 0 } else { 1 };
+            let b_usd = if b.0 == "USD" { 0 } else { 1 };
+            a_usd
+                .cmp(&b_usd)
+                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
+        });
+
+        let (cost_total, cost_currency) = match currency_totals.into_iter().next() {
+            Some((cur, total)) => (Some(total), Some(cur)),
+            None => (None, None),
         };
 
         Ok(DeepSeekPeriodSummary {
@@ -524,9 +608,9 @@ impl Database {
             return 0;
         };
         let sql = if include_opencode {
-            "SELECT COUNT(*) FROM deepseek_usage_events WHERE source IN ('proxy', 'csv', 'opencode')"
+            "SELECT COUNT(*) FROM deepseek_usage_events WHERE source IN ('proxy', 'csv', 'claude_delegate', 'opencode')"
         } else {
-            "SELECT COUNT(*) FROM deepseek_usage_events WHERE source IN ('proxy', 'csv')"
+            "SELECT COUNT(*) FROM deepseek_usage_events WHERE source IN ('proxy', 'csv', 'claude_delegate')"
         };
         let usage_count: i64 = conn.query_row(sql, [], |r| r.get(0)).unwrap_or(0);
         let cost_count: i64 = conn
@@ -534,6 +618,17 @@ impl Database {
             .unwrap_or(0);
         usage_count + cost_count
     }
+}
+
+fn local_day_from_ts(ts: i64) -> NaiveDate {
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|dt| dt.date_naive())
+        .or_else(|| {
+            DateTime::from_timestamp(ts, 0).map(|dt| dt.with_timezone(&Local).date_naive())
+        })
+        .unwrap_or(NaiveDate::MIN)
 }
 
 /// Calendar week starting Sunday at 00:00:00 in the local timezone up to `now`.
@@ -648,5 +743,129 @@ mod tests {
         assert_eq!(rolling.totals.total_tokens, 6700);
         assert_eq!(rolling.totals.request_count, 2);
         assert_eq!(rolling.by_model.len(), 2);
+    }
+
+    #[test]
+    fn reconciles_csv_and_claude_delegate_per_day_without_double_counting() {
+        let db = Database::open_in_memory().unwrap();
+        // Sunday 2026-12-20 12:00:00 local
+        let now = Local.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).unwrap();
+        let dec15_midnight = Local.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap().timestamp();
+        let dec15_noon = Local.with_ymd_and_hms(2026, 12, 15, 12, 0, 0).unwrap().timestamp();
+        let dec19_evening = Local.with_ymd_and_hms(2026, 12, 19, 18, 0, 0).unwrap().timestamp();
+        let dec20_morning = Local.with_ymd_and_hms(2026, 12, 20, 11, 0, 0).unwrap().timestamp();
+
+        // Dec 15: CSV has 1000 tokens / $0.10, claude_delegate ALSO has 1000 tokens / $0.10 -> must NOT double count!
+        db.upsert_deepseek_event(&DeepSeekUsageEvent {
+            event_key: "csv:dec15".into(),
+            source: "csv".into(),
+            occurred_at: dec15_midnight,
+            model: "deepseek-flash".into(),
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 700,
+            cache_write_tokens: 0,
+            total_tokens: 1000,
+            request_count: 10,
+            request_id: None,
+        })
+        .unwrap();
+        db.upsert_deepseek_event(&DeepSeekUsageEvent {
+            event_key: "claude_delegate:dec15".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec15_noon,
+            model: "deepseek-flash".into(),
+            input_tokens: 200,
+            output_tokens: 100,
+            cache_read_tokens: 700,
+            cache_write_tokens: 0,
+            total_tokens: 1000,
+            request_count: 10,
+            request_id: None,
+        })
+        .unwrap();
+        db.upsert_deepseek_cost(&DeepSeekCostEvent {
+            event_key: "csv:cost:dec15".into(),
+            source: "csv".into(),
+            occurred_at: dec15_midnight,
+            model: "deepseek-flash".into(),
+            wallet_type: "Paid".into(),
+            cost: 0.10,
+            currency: "USD".into(),
+        })
+        .unwrap();
+        db.upsert_deepseek_cost(&DeepSeekCostEvent {
+            event_key: "cost:claude_delegate:dec15".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec15_noon,
+            model: "deepseek-flash".into(),
+            wallet_type: "delegate".into(),
+            cost: 0.10,
+            currency: "USD".into(),
+        })
+        .unwrap();
+
+        // Dec 19 (previous week, inside last 30 days): claude_delegate only -> 5000 tokens / $0.50
+        db.upsert_deepseek_event(&DeepSeekUsageEvent {
+            event_key: "claude_delegate:dec19".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec19_evening,
+            model: "deepseek-flash".into(),
+            input_tokens: 1000,
+            output_tokens: 500,
+            cache_read_tokens: 3500,
+            cache_write_tokens: 0,
+            total_tokens: 5000,
+            request_count: 20,
+            request_id: None,
+        })
+        .unwrap();
+        db.upsert_deepseek_cost(&DeepSeekCostEvent {
+            event_key: "cost:claude_delegate:dec19".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec19_evening,
+            model: "deepseek-flash".into(),
+            wallet_type: "delegate".into(),
+            cost: 0.50,
+            currency: "USD".into(),
+        })
+        .unwrap();
+
+        // Dec 20 (today, current week): claude_delegate only -> 3000 tokens / $0.25
+        db.upsert_deepseek_event(&DeepSeekUsageEvent {
+            event_key: "claude_delegate:dec20".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec20_morning,
+            model: "deepseek-flash".into(),
+            input_tokens: 500,
+            output_tokens: 200,
+            cache_read_tokens: 2300,
+            cache_write_tokens: 0,
+            total_tokens: 3000,
+            request_count: 15,
+            request_id: None,
+        })
+        .unwrap();
+        db.upsert_deepseek_cost(&DeepSeekCostEvent {
+            event_key: "cost:claude_delegate:dec20".into(),
+            source: "claude_delegate".into(),
+            occurred_at: dec20_morning,
+            model: "deepseek-flash".into(),
+            wallet_type: "delegate".into(),
+            cost: 0.25,
+            currency: "USD".into(),
+        })
+        .unwrap();
+
+        let (week, rolling) = db.query_deepseek_summaries(now, false).unwrap();
+        // Current week = Dec 20 only
+        assert_eq!(week.totals.total_tokens, 3000);
+        assert_eq!(week.totals.request_count, 15);
+        assert!((week.cost_total.unwrap() - 0.25).abs() < 1e-6);
+
+        // Last 30 days = Dec 15 (1000, not 2000!) + Dec 19 (5000) + Dec 20 (3000) = 9000
+        assert_eq!(rolling.totals.total_tokens, 9000);
+        assert_eq!(rolling.totals.request_count, 45);
+        assert!((rolling.cost_total.unwrap() - 0.85).abs() < 1e-6);
     }
 }

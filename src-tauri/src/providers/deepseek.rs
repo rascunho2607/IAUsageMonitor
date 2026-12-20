@@ -2,6 +2,7 @@
 //! 1. Official balance endpoint: `GET https://api.deepseek.com/user/balance` (DPAPI-protected API key).
 //! 2. Local token & cost history aggregation (SQLite) from:
 //!    - Built-in local transparent proxy (`127.0.0.1:<port>`) capturing exact `usage` payloads
+//!    - Automatic read-only sync from Claude `deepseek-delegate` local usage log (`~/.claude/deepseek-delegate/usage.jsonl`)
 //!    - Official DeepSeek Console CSV exports (`amount-*.csv` and `cost-*.csv`) + generic CSV fallback
 //!    - Optional read-only sync from local OpenCode SQLite DB (`opencode.db`) for DeepSeek models
 //!
@@ -19,6 +20,9 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 pub const BALANCE_ENDPOINT: &str = "https://api.deepseek.com/user/balance";
 pub const SECRET_KEY_NAME: &str = "deepseek_api_key";
@@ -41,8 +45,13 @@ pub fn diagnostic(
     settings: &AppSettings,
     current: &DeepSeekData,
 ) -> IntegrationDiagnostic {
-    let auth_source = if current.has_api_key {
+    let has_delegate = claude_delegate_usage_path().is_some_and(|p| p.exists());
+    let auth_source = if current.has_api_key && has_delegate {
+        "API Key (Windows DPAPI) + Claude deepseek-delegate + Proxy local".to_string()
+    } else if current.has_api_key {
         "API Key (Windows DPAPI) + Proxy local".to_string()
+    } else if has_delegate {
+        "Claude deepseek-delegate (~/.claude/deepseek-delegate/usage.jsonl)".to_string()
     } else if settings.deepseek_proxy_enabled {
         format!("Proxy local ({})", current.proxy_url)
     } else {
@@ -54,9 +63,9 @@ pub fn diagnostic(
         name: "DeepSeek API".into(),
         status: current.status.clone(),
         auth_source,
-        auth_detected: current.has_api_key || current.proxy_running,
+        auth_detected: current.has_api_key || current.proxy_running || has_delegate,
         endpoint: BALANCE_ENDPOINT.into(),
-        notes: "A API DeepSeek oferece saldo oficial (/user/balance), mas não disponibiliza endpoint histórico de tokens. O histórico contabiliza chamadas do proxy local, CSVs oficiais exportados (amount-*.csv / cost-*.csv) ou OpenCode (se ativado).".into(),
+        notes: "A API DeepSeek oferece saldo oficial (/user/balance), mas não disponibiliza endpoint histórico de tokens. O histórico sincroniza automaticamente ~/.claude/deepseek-delegate/usage.jsonl (quando presente), chamadas do proxy local, CSVs oficiais importados (amount/cost) ou OpenCode (se ativado).".into(),
         last_sync: current.last_updated.clone(),
         last_error: current.raw_error.clone(),
     }
@@ -233,12 +242,162 @@ pub fn sync_opencode_deepseek(db: &Database) -> usize {
     inserted
 }
 
+fn claude_delegate_usage_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| {
+        home.join(".claude")
+            .join("deepseek-delegate")
+            .join("usage.jsonl")
+    })
+}
+
+/// Automatic read-only ingestion of Claude's `deepseek-delegate` local usage log
+/// (`~/.claude/deepseek-delegate/usage.jsonl`).
+/// Captures exact tokens (`prompt_tokens`, `completion_tokens`, `cache_hit_tokens`),
+/// request steps, model, and exact `cost_usd`, deduplicated per job/entry.
+pub fn sync_claude_deepseek_delegate(db: &Database) -> usize {
+    let Some(path) = claude_delegate_usage_path() else {
+        return 0;
+    };
+    sync_claude_deepseek_delegate_from_path(db, &path)
+}
+
+pub fn sync_claude_deepseek_delegate_from_path(db: &Database, path: &Path) -> usize {
+    let Ok(file) = File::open(path) else {
+        return 0;
+    };
+    let reader = BufReader::new(file);
+    let mut inserted = 0usize;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+
+        let Some(ts_raw) = val.get("ts").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(occurred_at) = parse_flexible_timestamp(ts_raw) else {
+            continue;
+        };
+
+        let model = val
+            .get("api_model")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                val.get("model")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("deepseek")
+            .to_string();
+
+        let prompt_tokens = val
+            .get("prompt_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let completion_tokens = val
+            .get("completion_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let cache_hit = val
+            .get("cache_hit_tokens")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            .max(0);
+
+        let total_tokens = prompt_tokens + completion_tokens;
+        let cost_usd = val
+            .get("cost_usd")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+
+        if total_tokens <= 0 && cost_usd <= 0.0 {
+            continue;
+        }
+
+        // `prompt_tokens` already includes `cache_hit_tokens` (matches DeepSeek Console CSV).
+        let input_uncached = (prompt_tokens - cache_hit).max(0);
+        let request_count = val
+            .get("steps")
+            .and_then(|v| v.as_i64())
+            .filter(|&s| s > 0)
+            .unwrap_or(1);
+
+        let job_id = val
+            .get("job_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
+        let event_key = if let Some(ref jid) = job_id {
+            format!("claude_delegate:job:{jid}")
+        } else {
+            let tool = val.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let mut hasher = Sha256::new();
+            hasher.update(format!(
+                "{ts_raw}|{tool}|{model}|{prompt_tokens}|{completion_tokens}|{cache_hit}|{cost_usd:.10}"
+            ));
+            let digest = hex::encode(hasher.finalize());
+            format!("claude_delegate:{}", &digest[..32])
+        };
+
+        if total_tokens > 0 {
+            let event = DeepSeekUsageEvent {
+                event_key: event_key.clone(),
+                source: "claude_delegate".into(),
+                occurred_at,
+                model: model.clone(),
+                input_tokens: input_uncached,
+                output_tokens: completion_tokens,
+                cache_read_tokens: cache_hit,
+                cache_write_tokens: 0,
+                total_tokens,
+                request_count,
+                request_id: job_id,
+            };
+            if let Ok((true, _)) = db.upsert_deepseek_event(&event) {
+                inserted += 1;
+            }
+        }
+
+        if cost_usd > 0.0 {
+            let cost_event = DeepSeekCostEvent {
+                event_key: format!("cost:{event_key}"),
+                source: "claude_delegate".into(),
+                occurred_at,
+                model,
+                wallet_type: "delegate".into(),
+                cost: cost_usd,
+                currency: "USD".into(),
+            };
+            let _ = db.upsert_deepseek_cost(&cost_event);
+        }
+    }
+
+    inserted
+}
+
 pub async fn fetch(
     client: &Client,
     db: &Database,
     settings: &AppSettings,
     proxy_running: bool,
 ) -> DeepSeekData {
+    let _ = sync_claude_deepseek_delegate(db);
     if settings.deepseek_include_opencode {
         let _ = sync_opencode_deepseek(db);
     }
@@ -288,7 +447,14 @@ pub async fn fetch(
         ConnectionStatus::Unconfigured
     };
 
-    let capture_note = if proxy_running && settings.deepseek_include_opencode {
+    let has_delegate = claude_delegate_usage_path().is_some_and(|p| p.exists());
+    let capture_note = if has_delegate && proxy_running {
+        format!(
+            "Sincronização automática ativa (Claude deepseek-delegate + proxy {proxy_url} + CSVs)."
+        )
+    } else if has_delegate {
+        "Sincronização automática ativa via ~/.claude/deepseek-delegate/usage.jsonl (reconciliado com CSVs).".into()
+    } else if proxy_running && settings.deepseek_include_opencode {
         format!(
             "Captura local ativa (proxy {proxy_url} + OpenCode + CSVs). Contabiliza apenas chamadas capturadas localmente ou importadas."
         )
@@ -891,5 +1057,39 @@ u1,2026-12-15T00:00:00-03:00,2026-12-16T00:00:00-03:00,deepseek-flash,deepseek-f
         let dup = import_csv_content(&db, csv).unwrap();
         assert_eq!(dup.imported, 0);
         assert_eq!(dup.skipped_duplicates, 2);
+    }
+
+    #[test]
+    fn syncs_claude_deepseek_delegate_jsonl_with_exact_tokens_and_cost() {
+        let db = Database::open_in_memory().unwrap();
+        let tmp_path = std::env::temp_dir().join(format!(
+            "ai_usage_monitor_delegate_test_{}.jsonl",
+            std::process::id()
+        ));
+        let content = "\
+{\"ts\":\"2026-12-20T14:00:00.000Z\",\"tool\":\"ping\",\"model\":\"deepseek-flash\",\"api_model\":\"deepseek-flash\",\"prompt_tokens\":36,\"completion_tokens\":13,\"cost_usd\":0.0000132}
+{\"ts\":\"2026-12-20T14:04:16.048Z\",\"tool\":\"delegate_task\",\"job_id\":\"j-20261220135855-18fdb6eb\",\"model\":\"deepseek-flash\",\"api_model\":\"deepseek-flash\",\"steps\":60,\"prompt_tokens\":7360127,\"completion_tokens\":65784,\"cache_hit_tokens\":7084672,\"cache_miss_tokens\":107276,\"reasoning_tokens\":38946,\"cost_usd\":0.101967}
+";
+        std::fs::write(&tmp_path, content).unwrap();
+
+        let inserted1 = sync_claude_deepseek_delegate_from_path(&db, &tmp_path);
+        assert_eq!(inserted1, 2);
+
+        // Re-syncing the same file must be 100% idempotent
+        let inserted2 = sync_claude_deepseek_delegate_from_path(&db, &tmp_path);
+        assert_eq!(inserted2, 0);
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let now = Local.with_ymd_and_hms(2026, 12, 20, 15, 0, 0).unwrap();
+        let (week, rolling) = db.query_deepseek_summaries(now, false).unwrap();
+        assert_eq!(week.totals.input_tokens, 36 + (7_360_127 - 7_084_672));
+        assert_eq!(week.totals.output_tokens, 13 + 65_784);
+        assert_eq!(week.totals.cache_read_tokens, 7_084_672);
+        assert_eq!(week.totals.total_tokens, 49 + 7_425_911);
+        assert_eq!(week.totals.request_count, 1 + 60);
+        assert!((week.cost_total.unwrap() - 0.1019802).abs() < 1e-6);
+        assert_eq!(week.cost_currency.as_deref(), Some("USD"));
+        assert_eq!(rolling.totals.total_tokens, week.totals.total_tokens);
     }
 }
