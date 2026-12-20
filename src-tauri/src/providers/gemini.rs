@@ -345,8 +345,20 @@ async fn fetch_via_agy_cli(agy_bin: &PathBuf) -> Result<SubscriptionProviderData
 
     #[cfg(windows)]
     {
-        // CREATE_NO_WINDOW prevents any console window flash on Windows
-        cmd.creation_flags(0x08000000);
+        // DETACHED_PROCESS prevents Windows from spawning even a hidden `conhost.exe` /
+        // Windows Terminal host for native `.exe` binaries like `agy.exe` on every refresh.
+        // Batch wrappers (`.cmd`/`.bat`) keep CREATE_NO_WINDOW.
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let is_batch = agy_bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        cmd.creation_flags(if is_batch {
+            CREATE_NO_WINDOW
+        } else {
+            DETACHED_PROCESS
+        });
     }
 
     let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
